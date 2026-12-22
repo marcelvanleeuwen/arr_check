@@ -311,7 +311,7 @@ def eligible_file(file):
     return hdr and atmos
 
 
-def assess_series(api, series):
+def assess_series(api, series, require_quality=True):
     episodes = api("episode?" + urlencode({"seriesId": series["id"]}))
     files = api("episodefile?" + urlencode({"seriesId": series["id"]}))
     if not isinstance(episodes, list) or not isinstance(files, list):
@@ -334,11 +334,11 @@ def assess_series(api, series):
             file = by_id.get(ep.get("episodeFileId"))
             if ep.get("hasFile") is not True or file is None:
                 missing += 1
-            elif not eligible_file(file):
+            elif require_quality and not eligible_file(file):
                 bad_ids.add(file["id"])
         # Check additional files registered for this season.
         for file in files:
-            if file.get("seasonNumber") == number and not eligible_file(file):
+            if require_quality and file.get("seasonNumber") == number and not eligible_file(file):
                 bad_ids.add(file["id"])
         ok = bool(eps) and not missing and not bad_ids
         result.append((number, ok, len(eps), missing, len(bad_ids)))
@@ -658,17 +658,133 @@ def run_lidarr(api, args):
     return 0
 
 
+def series_year(series):
+    year = str(series.get("year", ""))
+    if re.fullmatch(r"[1-9][0-9]{3}", year):
+        return int(year)
+    first = str(series.get("firstAired") or "")
+    if re.match(r"[1-9][0-9]{3}-", first):
+        return int(first[:4])
+    return None
+
+
+def fully_downloaded(api, series):
+    rows = assess_series(api, series, require_quality=False)
+    if not complete_series(series, rows):
+        return False
+    totals = {number: count for number, _, count, _, _ in rows}
+    for season in series["seasons"]:
+        number = season["seasonNumber"]
+        expected = (season.get("statistics") or {}).get("totalEpisodeCount")
+        if number > 0 and expected and totals.get(number) != expected:
+            return False
+    return True
+
+
+def earlier_series_targets(series, cutoff):
+    year = series_year(series)
+    if not is_ended(series) or year is None or year >= cutoff or series.get("monitored") is not True:
+        return set(), False
+    return {n for n in monitored_seasons(series) if n > 0}, is_ended(series)
+
+
+def monitor_targets(api, series):
+    regular = {s["seasonNumber"]: s for s in series["seasons"] if s["seasonNumber"] > 0}
+    inactive = {n for n, season in regular.items() if season.get("monitored") is False}
+    enable_series = series.get("monitored") is False
+    if not inactive and not enable_series:
+        return set(), False, set()
+    rows = assess_series(api, series)
+    matched = {n for n, ok, *_ in rows if ok}
+    complete = bool(rows) and all(ok for _, ok, *_ in rows)
+    return inactive - matched, enable_series and not complete, matched
+
+
+def scan_before(api, args, series_list, started):
+    cutoff = args.verify_before
+    plan = {}
+    matches = unknown = seasons = ended = incomplete = errors = 0
+    newer = enable_series = enable_seasons = newer_errors = 0
+    print(f"Ended series started before {cutoff}. All regular episodes must have files. "
+          "Newer series: keep complete HDR + Atmos seasons unchanged. Specials excluded.")
+    for series in series_list:
+        title = series.get("title") or str(series["id"])
+        year = series_year(series)
+        if year is None:
+            unknown += 1
+            print(f"SKIP        {title} | unknown start year")
+            continue
+        if year >= cutoff:
+            newer += 1
+            try:
+                target, whole, matched = monitor_targets(api, series)
+            except (URLError, ValueError, KeyError, TypeError) as exc:
+                newer_errors += 1
+                print(f"ERROR: {title}: {exc}")
+                continue
+            if matched:
+                numbers = ", ".join(f"S{n:02d}" for n in sorted(matched))
+                print(f"UNCHANGED   {title} ({year}) | HDR + Atmos: {numbers}", flush=True)
+            enable_series += int(whole)
+            enable_seasons += len(target)
+            if target or whole:
+                numbers = ", ".join(f"S{n:02d}" for n in sorted(target)) or "none"
+                label = "MONITOR" if args.monitor else "PREVIEW"
+                print(f"{label:11} {title} ({year}) | seasons to enable: {numbers} | "
+                      + ("enable series" if whole else "series already monitored"))
+                if args.monitor:
+                    plan[series["id"]] = (title, target, whole, True)
+            continue
+        matches += 1
+        if not is_ended(series):
+            print(f"SKIP        {title} ({year}) | series not marked Ended, all seasons unchanged")
+            continue
+        ended += 1
+        try:
+            if not fully_downloaded(api, series):
+                incomplete += 1
+                print(f"SKIP        {title} ({year}) | incomplete or no files, all seasons unchanged", flush=True)
+                continue
+        except (URLError, ValueError, KeyError, TypeError) as exc:
+            errors += 1
+            print(f"ERROR: {title}: {exc}")
+            continue
+        target, whole = earlier_series_targets(series, cutoff)
+        seasons += len(target)
+        numbers = ", ".join(f"S{n:02d}" for n in sorted(target)) or "none"
+        status = "already unmonitored" if series.get("monitored") is not True else (
+            "unmonitor series (ended)" if whole else "keep series monitored")
+        print(f"MATCH       {title} ({year}) | seasons to unmonitor: {numbers} | {status}", flush=True)
+        if args.unmonitor and (target or whole):
+            plan[series["id"]] = (title, target, whole, False)
+    scan_report(started, {
+        "Total series": len(series_list),
+        f"Started before {cutoff}": matches,
+        "Complete ended series": ended - incomplete - errors,
+        "Incomplete or empty": incomplete,
+        "Not marked Ended (skipped)": matches - ended,
+        "Unknown start year": unknown,
+        "Eligible seasons to disable": seasons,
+        f"Started in {cutoff} or later": newer,
+        "Eligible series to enable": enable_series,
+        "Eligible seasons to enable": enable_seasons,
+    }, errors + newer_errors)
+    return apply_sonarr_plan(api, args, plan, errors + newer_errors)
+
+
 def run_sonarr(api, args):
 
     started = monotonic()
     season_count = found_seasons = found_ended = incomplete_ended = 0
-    has_action = args.unmonitor
+    has_action = args.unmonitor or args.monitor
     print("Read-only scan." if not has_action else
           "Apply changes automatically after scanning." if args.yes else "Confirm changes after scanning.")
     all_series = api("series")
     if not isinstance(all_series, list):
         raise ValueError("Unexpected series list from Sonarr.")
 
+    if args.verify_before is not None:
+        return scan_before(api, args, all_series, started)
     plan = {}
     errors = 0
     print(f"{len(all_series)} series to check.\n")
@@ -706,10 +822,8 @@ def run_sonarr(api, args):
             incomplete_ended += 1
             print(f"KEEP SERIES {title} | One or more seasons failed the check")
         if target or whole:
-            plan[series["id"]] = (title, target, whole)
+            plan[series["id"]] = (title, target, whole, False)
 
-    count = sum(len(seasons) for _, seasons, _ in plan.values())
-    whole_count = sum(whole for _, _, whole in plan.values())
     monitored_count = sum(s.get("monitored") is True for s in all_series)
     scan_report(started, {
         "Total series": len(all_series),
@@ -721,7 +835,11 @@ def run_sonarr(api, args):
         "Complete ended series": found_ended,
         "Incomplete ended series": incomplete_ended,
     }, errors)
-    if not has_action:
+    return apply_sonarr_plan(api, args, plan, errors)
+
+
+def apply_sonarr_plan(api, args, plan, errors):
+    if not (args.unmonitor or args.monitor):
         print("No changes made.")
         return 0 if not errors else 1
     if errors:
@@ -730,37 +848,49 @@ def run_sonarr(api, args):
     if not plan:
         print("No changes needed.")
         return 0
-    print_report("PLANNED CHANGES", {
-        "Seasons to unmonitor": count,
-        "Series to unmonitor": whole_count,
-    })
+    totals = {}
+    confirmed = {}
+    for enable, action in ((False, "unmonitor"), (True, "monitor")):
+        if not getattr(args, action):
+            continue
+        selected = [item for item in plan.values() if item[3] == enable]
+        totals[f"Seasons to {action}"] = sum(len(item[1]) for item in selected)
+        totals[f"Series to {action}"] = sum(item[2] for item in selected)
+        confirmed[f"Seasons {action}ed"] = 0
+        confirmed[f"Series {action}ed"] = 0
+    print_report("PLANNED CHANGES", totals)
     if args.yes:
         print("Automatic confirmation enabled (--yes).")
-    elif input("Type YES to stop monitoring the listed seasons or series: ").strip() != "YES":
+    elif input("Type YES to apply the planned monitoring changes: ").strip() != "YES":
         print("Cancelled. No changes made.")
         return 0
 
-    changed = 0
-    changed_whole = 0
-
-    def confirmed_changes():
-        print_report("CONFIRMED CHANGES", {
-            "Seasons unmonitored": changed,
-            "Series unmonitored": changed_whole,
-        })
-
-    for series_id, (title, planned, planned_whole) in plan.items():
+    for series_id, (title, planned, planned_whole, enable) in plan.items():
         # Refresh the series before making changes.
         try:
             current = api(f"series/{series_id}")
-            if current.get("monitored") is not True:
+            original_status = current.get("monitored")
+            if enable:
+                year = series_year(current)
+                now_eligible, whole, _ = monitor_targets(api, current)
+                if (year is None or year < args.verify_before or whole != planned_whole
+                        or now_eligible - planned):
+                    print(f"UNCHANGED: {title} year, quality or monitoring settings changed.")
+                    continue
+            elif original_status is not True:
                 print(f"UNCHANGED: {title} is no longer monitored.")
                 continue
-            original_status = current.get("monitored")
-            rows = assess_series(api, current)
-            now_eligible = {n for n, ok, *_ in rows if ok} & monitored_seasons(current)
+            elif args.verify_before is not None:
+                now_eligible, still_ended = earlier_series_targets(current, args.verify_before)
+                if not still_ended or now_eligible - planned or not fully_downloaded(api, current):
+                    print(f"UNCHANGED: {title} no longer qualifies or the season list changed.")
+                    continue
+                whole = planned_whole
+            else:
+                rows = assess_series(api, current)
+                now_eligible = {n for n, ok, *_ in rows if ok} & monitored_seasons(current)
+                whole = planned_whole and complete_series(current, rows)
             target = planned & now_eligible
-            whole = planned_whole and original_status is True and complete_series(current, rows)
             for number in sorted(planned - target):
                 print(f"UNCHANGED: {title} S{number:02d} (status or files changed)")
             if planned_whole and not whole:
@@ -770,27 +900,28 @@ def run_sonarr(api, args):
             original_flags = {s["seasonNumber"]: s["monitored"] for s in current["seasons"]}
             for season in current["seasons"]:
                 if season["seasonNumber"] in target:
-                    season["monitored"] = False
+                    season["monitored"] = enable
             if whole:
-                current["monitored"] = False
+                current["monitored"] = enable
             api(f"series/{series_id}", "PUT", current)
             verified = api(f"series/{series_id}")
             flags = {s["seasonNumber"]: s["monitored"] for s in verified["seasons"]}
-            expected = {n: (False if n in target else flag) for n, flag in original_flags.items()}
-            expected_status = False if whole else original_status
+            expected = {n: (enable if n in target else flag) for n, flag in original_flags.items()}
+            expected_status = enable if whole else original_status
             if verified.get("monitored") != expected_status or any(flags.get(n) != v for n, v in expected.items()):
                 raise ValueError("Saved settings differ from the plan. Check the series in Sonarr.")
-            changed += len(target)
-            changed_whole += int(whole)
+            action = "monitored" if enable else "unmonitored"
+            confirmed[f"Seasons {action}"] += len(target)
+            confirmed[f"Series {action}"] += int(whole)
             if target:
                 print(f"UPDATED: {title}: " + ", ".join(f"S{n:02d}" for n in sorted(target)))
             if whole:
-                print(f"SERIES OFF: {title} (entire series unmonitored)")
+                print(f"UPDATED: {title} | series {action}")
         except (URLError, ValueError, KeyError, TypeError) as exc:
             print(f"ERROR in {title}: {exc}\nStopped. Check this series in Sonarr.", file=sys.stderr)
-            confirmed_changes()
+            print_report("CONFIRMED CHANGES", confirmed)
             return 1
-    confirmed_changes()
+    print_report("CONFIRMED CHANGES", confirmed)
     return 0
 
 
@@ -812,8 +943,12 @@ def options(parser, name):
         flag(settings, "--ffprobe", "Read files directly with ffprobe.", "--verify-files")
         parser.epilog = "Example: %(prog)s --verify-mixed --remove. Removal requires a Lidarr recycle bin. Removal applies to all selected removal checks."
     else:
-        flag(checks, "--verify-hdr-atmos", "Check monitored and unmonitored seasons for HDR and Atmos. Skip season 0.")
-        flag(actions, "--unmonitor", "Stop monitoring matching seasons and ended series where every regular season qualifies.")
+        flag(actions, "--monitor", "With --verify-before YEAR, enable series starting in YEAR or later unless all regular seasons have HDR and Atmos. Skip matching seasons.")
+        mode = checks.add_mutually_exclusive_group()
+        mode.add_argument("--verify-before", type=int, metavar="YEAR",
+                          help="Preview monitoring changes by series start year. For older series, require Ended status. Require files for every regular episode. Ignore HDR and Atmos.")
+        flag(mode, "--verify-hdr-atmos", "Check monitored and unmonitored seasons for HDR and Atmos. Skip season 0.")
+        flag(actions, "--unmonitor", "Stop monitoring selected seasons and qualifying ended series.")
     port = 8686 if name == "lidarr" else 8989
     settings.add_argument("--url", f"--{name}-url", default=f"http://localhost:{port}",
                           help="Server address (default %(default)s).")
@@ -851,11 +986,15 @@ def main():
             description="Checks are read-only by default. Actions require confirmation unless you use --yes.")
         options(sub, name)
     args = parser.parse_args()
+    if args.service == "sonarr" and args.monitor and args.verify_before is None:
+        parser.error("--monitor requires --verify-before YEAR.")
+    if args.service == "sonarr" and args.verify_before is not None and not 1000 <= args.verify_before <= 9999:
+        parser.error("--verify-before requires a four-digit year.")
     if args.unmonitor:
         if args.service == "lidarr" and not args.verify_24bit:
             parser.error("--unmonitor requires --verify-24bit.")
-        if args.service == "sonarr" and not args.verify_hdr_atmos:
-            parser.error("--unmonitor requires --verify-hdr-atmos.")
+        if args.service == "sonarr" and not args.verify_hdr_atmos and args.verify_before is None:
+            parser.error("--unmonitor requires --verify-hdr-atmos or --verify-before YEAR.")
     if args.service == "lidarr":
         if args.remove and not (args.verify_incomplete or args.verify_mixed or args.verify_vinyl):
             parser.error("--remove requires --verify-incomplete, --verify-mixed or --verify-vinyl.")

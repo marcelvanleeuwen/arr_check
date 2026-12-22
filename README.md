@@ -77,8 +77,33 @@ LOSSY       Artist - Album C | MP3 / 44.1 kHz / 320 kbps | 32 files
 
 | Option | What it does |
 | --- | --- |
+| `--verify-before YEAR` | Preview both sides of the start year cutoff. Skip unknown years and season 0. |
+| `--monitor` | With `--verify-before YEAR`, enable monitoring from YEAR onward. Skip complete HDR + Atmos seasons and series. |
 | `--verify-hdr-atmos` | Check monitored and unmonitored series and seasons. Skip specials (season 0). Default check. |
-| `--unmonitor` | Stop monitoring complete seasons that pass the check. For ended series, also stop monitoring the series if every regular season passes. |
+| `--unmonitor` | Stop monitoring selected seasons. Turn off the series itself only if it has ended and passes the selected check. |
+
+### Start year
+
+```sh
+python3 arr_check.py sonarr --verify-before 2020
+python3 arr_check.py sonarr --verify-before 2020 --unmonitor
+```
+
+The first command previews both directions. The second applies only the older-series rule.
+
+With `--unmonitor`, a fully downloaded, ended series that started in 2019 qualifies, including seasons released after 2019. A series that started in 2020 does not. This check leaves ongoing series and all their seasons unchanged, even if the series started before 2020.
+
+To disable monitoring, Sonarr must report a file for every regular episode, including those in unmonitored seasons. If a single episode is missing, the entire series stays unchanged. The script checks again before saving. Video and audio quality do not matter. Use it separately from `--verify-hdr-atmos`.
+
+To apply both rules with one confirmation:
+
+```sh
+python3 arr_check.py sonarr --verify-before 2020 --unmonitor --monitor
+```
+
+For series starting in 2020 or later, `--monitor` leaves complete HDR + Atmos seasons unchanged. If every regular season qualifies, the series stays unchanged too. Otherwise the script enables the series and only the seasons that need files or upgrades, even if they were disabled manually. It checks again before saving. Season 0 stays unchanged.
+
+### HDR and Atmos
 
 Every episode must have a file, and Sonarr must report both HDR and Dolby Atmos for every file. Ongoing series stay monitored. The script leaves unmonitored series and seasons unchanged.
 
@@ -113,4 +138,4 @@ When you request changes, the script shows the plan before applying it. The fina
 | `--yes`, `-y` | Skip all confirmations, including file removal. |
 | `--help`, `-h` | Show help for the selected service. |
 
-Always include the matching `--verify-*` option when using an action. Type `YES` to stop monitoring or `REMOVE` to remove files. Any other answer cancels the operation.
+Always include the matching `--verify-*` option when using an action. Type `YES` to confirm monitoring changes or `REMOVE` to remove files. Any other answer cancels the operation.
