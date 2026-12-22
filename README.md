@@ -1,6 +1,6 @@
 # arr_check
 
-Check Lidarr albums for 24-bit audio, mixed bit depths and vinyl sources. Check Sonarr episodes for HDR and Dolby Atmos.
+Check Lidarr albums for 24-bit audio, mixed codecs or bit depths and vinyl sources. Check Sonarr episodes for HDR and Dolby Atmos.
 
 Requires Python 3. No extra Python packages are needed.
 
@@ -19,36 +19,57 @@ Enter your API key when prompted, or set `LIDARR_API_KEY` or `SONARR_API_KEY` in
 
 | Option | What it does |
 | --- | --- |
-| `--verify-24bit` | Find complete monitored albums with only 24-bit tracks. Default check. |
-| `--verify-mixed` | Find monitored albums with both 24-bit tracks and tracks of another bit depth. All bit depths must be known. |
-| `--verify-vinyl` | Look for signs of a vinyl source, including on unmonitored albums. |
+| `--verify-24bit` | Find complete albums with only 24-bit tracks. Default check. |
+| `--verify-incomplete` | Find albums with some audio files and missing tracks. |
+| `--verify-mixed` | Find albums with mixed codecs, mixed bit depths, or lossy files alongside files of known bit depth. MP3 and FLAC count as mixed even when the FLAC bit depth is unknown. |
+| `--verify-vinyl` | Check all albums for vinyl sources, including unmonitored albums. Shows each result as the scan runs, including audio details and progress. |
 | `--ffprobe` | Read audio files directly. Requires FFmpeg's `ffprobe` and access to the file paths used by Lidarr. Alias: `--verify-files`. |
 | `--unmonitor` | Stop monitoring complete albums found by `--verify-24bit`. |
-| `--remove` | Remove all files from albums found by `--verify-mixed` or `--verify-vinyl`. Keep or turn album monitoring on. |
+| `--remove` | Remove all files from eligible albums found by `--verify-incomplete`, `--verify-mixed` or `--verify-vinyl`. Keep or turn album monitoring on. |
 
-Check mixed albums first, then review the removal list before confirming.
+Scan incomplete albums first. The second command asks for confirmation before removing all remaining files from eligible albums.
+
+```sh
+python3 arr_check.py lidarr --verify-incomplete
+python3 arr_check.py lidarr --verify-incomplete --remove
+```
+
+Incomplete removal requires a monitored album and artist, at least one linked file and a track explicitly marked missing. The script skips empty albums and inconsistent file lists. A track count difference alone does not trigger removal.
+
+To check mixed albums:
 
 ```sh
 python3 arr_check.py lidarr --verify-mixed
 python3 arr_check.py lidarr --verify-mixed --remove
 ```
 
-**Removal includes every track on each matching album, even 24-bit tracks.** If you select both mixed and vinyl checks, removal applies to both groups.
+**Removal includes every track on each eligible album, even 24-bit tracks.** Different codecs (such as MP3 and FLAC) or different bit depths qualify. A lossy file paired with a file of known bit depth also qualifies, even if the second codec is unknown. A known codec difference is enough even if bit depth is unavailable. Removal takes priority over `--unmonitor` and keeps the album monitored. The script skips removal if file paths are missing or the file list changes. Removal applies to all selected removal checks. Each album is cleared at most once.
 
-Before removing files, set a **Recycle Bin** folder in Lidarr under **Settings > Media Management** and turn off **Unmonitor Deleted Tracks**. The script must be able to access the recycle bin at the same path.
+Before removing files, set a **Recycle Bin** folder in Lidarr under **Settings > Media Management** and turn off **Unmonitor Deleted Tracks**. Lidarr must be able to list the parent folder and write to the recycle bin. The script checks the folder through the Lidarr API, so the path does not need to exist on the computer running the script.
 
 ### Scan results
+
+Files are grouped by format, bit depth and sample rate. Lossy formats such as MP3 and AAC also show the bitrate when available. The scan uses Lidarr metadata by default and falls back to the file extension for the format. Use `--ffprobe` to read the files directly.
+
+```text
+24-BIT      Artist - Album A | FLAC / 24-bit / 96 kHz | 10 tracks, complete
+MIXED       Artist - Album B | 2 × FLAC / 16-bit / 44.1 kHz, 8 × FLAC / 24-bit / 96 kHz
+LOSSY       Artist - Album C | MP3 / 44.1 kHz / 320 kbps | 32 files
+```
+
+`UNKNOWN` refers to bit depth. Recognized lossy codecs do not count toward the unknown bit depth total. For containers such as OGG and M4A, the codec determines whether the audio is lossy.
 
 | Result | Meaning |
 | --- | --- |
 | `24-BIT` | The album is complete and all files are 24-bit. |
-| `MIXED` | The album contains 24-bit files and files of another known bit depth. Tracks may still be missing. |
+| `MIXED` | Files differ in codec or bit depth, or the album combines lossy files with files of known bit depth. |
 | `NOT 24-BIT` | None of the files are 24-bit. |
 | `INCOMPLETE` | Tracks or files are missing. |
-| `UNKNOWN` | The scan could not determine the bit depth of one or more files. |
-| `UNCERTAIN` | The bit depths differ, but a missing file path prevents a confirmed mixed result. |
+| `LOSSY` | All files use lossy codecs such as MP3, AAC, Vorbis or Opus. |
+| `UNKNOWN` | The scan could not classify the album, usually because bit depth information is missing or conflicting. |
 | `NO AUDIO` | Lidarr reports no audio files for the album. |
-| `VINYL` | At least one file shows signs of a vinyl source. |
+| `VINYL` | At least one file shows signs of a vinyl source. The result includes the evidence. |
+| `NO VINYL` | No vinyl source was identified in the available metadata. |
 | `UNMONITOR planned` | The script plans to stop monitoring this album. |
 | `REMOVE ALL FILES` | The script plans to remove every file in this album. |
 
@@ -74,6 +95,16 @@ python3 arr_check.py sonarr --verify-hdr-atmos --unmonitor
 | `KEEP SERIES` | The ended series failed the full check. Individual seasons may still qualify. |
 | `UNMONITOR` | The script plans to stop monitoring this season or series. |
 
+## Scan summary
+
+Each scan shows the library size, monitoring status, results, errors and elapsed time. The timer stops before confirmation and changes.
+
+Lidarr counts each scanned album once. Audio checks include monitored and unmonitored albums. The 24-bit total is split by monitoring status. A complete 24-bit album with different codecs can also count as mixed. Vinyl is a separate check. Already unmonitored albums are skipped for incomplete and mixed removal and unmonitoring. Explicit vinyl removal still applies to unmonitored albums.
+
+Sonarr counts regular seasons from successfully scanned series. Specials are excluded.
+
+When you request changes, the script shows the plan before applying it. The final report counts only changes verified by Lidarr or Sonarr. After file removal, Lidarr lists each affected artist and album, the reason (incomplete, mixed or vinyl) and the number of files removed. The album stays in Lidarr.
+
 ## Shared options
 
 | Option | What it does |
@@ -82,4 +113,4 @@ python3 arr_check.py sonarr --verify-hdr-atmos --unmonitor
 | `--yes`, `-y` | Skip all confirmations, including file removal. |
 | `--help`, `-h` | Show help for the selected service. |
 
-Always include the matching `--verify-*` option when using an action. Type `YES` to stop monitoring or `DELETE` to remove files. Any other answer cancels the operation.
+Always include the matching `--verify-*` option when using an action. Type `YES` to stop monitoring or `REMOVE` to remove files. Any other answer cancels the operation.

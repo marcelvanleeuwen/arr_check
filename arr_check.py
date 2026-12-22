@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check Lidarr for 24-bit audio and Sonarr for HDR and Dolby Atmos. Read-only by default."""
 from collections import defaultdict
+from time import monotonic
 import argparse
 from getpass import getpass
 import json
 import os
+import ntpath
+import posixpath
 import re
 import shutil
 import subprocess
@@ -30,7 +33,7 @@ def metadata_bits(file):
     return values.pop() if len(values) == 1 else None
 
 
-def probe_bits(file):
+def probe_bits(file, report=None):
     """Read bit depth directly from the file with ffprobe."""
     path = file.get("path")
     if not path or not os.path.isfile(path):
@@ -38,11 +41,13 @@ def probe_bits(file):
     try:
         process = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "a",
-             "-show_entries", "stream=bits_per_raw_sample,bits_per_sample",
+             "-show_entries", "stream=bits_per_raw_sample,bits_per_sample,codec_name,sample_rate,bit_rate",
              "-of", "json", "-i", path],
             capture_output=True, text=True, timeout=30, check=True,
         )
         streams = json.loads(process.stdout).get("streams", [])
+        if report is not None:
+            report.extend(streams)
         values = [parse_bits(s.get("bits_per_raw_sample"))
                   or parse_bits(s.get("bits_per_sample")) for s in streams]
         return values[0] if values and all(b == values[0] for b in values) else None
@@ -50,7 +55,89 @@ def probe_bits(file):
         return None
 
 
-def assess_album(api, album, get_bits=metadata_bits):
+def audio_rate(value, unit):
+    """Return kHz or kbps. Bare Lidarr rates may already be in kilo-units."""
+    match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*([km]?)(?:hz|bps|bits?/s|b/s)?",
+                         str(value).strip().lower())
+    if not match:
+        return None
+    number = float(match[1].replace(",", "."))
+    if not 0 < number < 1e10:
+        return None
+    if match[2] == "m":
+        number *= 1000
+    elif not match[2] and (number >= 1000 or re.search("[a-z]", str(value), re.I)):
+        number /= 1000
+    return round(number) if unit == "kbps" else number
+
+
+def audio_details(file, bits, streams=None):
+    if streams is None:
+        sources = [file.get("mediaInfo") or {},
+                   (file.get("audioTags") or {}).get("mediaInfo") or {}, file]
+    else:
+        sources = streams if len(streams) == 1 else []
+
+    def field(*keys):
+        return next((source[k] for source in sources for k in keys if source.get(k)), None)
+
+    ext = os.path.splitext(file.get("path") or file.get("relativePath") or "")[1][1:].upper()
+    codec = str(field("codec_name", "audioCodec", "codec") or "").strip().upper()
+    if codec.startswith("PCM"):
+        codec = "PCM"
+    elif "ALAC" in codec or "APPLE LOSSLESS" in codec:
+        codec = "ALAC"
+    elif "AAC" in codec:
+        codec = "AAC"
+    elif codec in ("MPEG AUDIO LAYER 3", "MPEG-1 AUDIO LAYER 3"):
+        codec = "MP3"
+    if not codec or codec in ("UNKNOWN", "N/A", "MPEG AUDIO"):
+        codec = ext or "Unknown format"
+    if codec in ("OGG VORBIS", "OGG OPUS"):
+        codec = codec.split()[-1]
+    if codec.startswith("FLAC"):
+        codec = "FLAC"
+    fmt = f"{ext} ({codec})" if ext in ("WAV", "AIFF", "AIF", "M4A", "OGG") and ext != codec else codec
+    rate = audio_rate(field("sample_rate", "audioSampleRate", "sampleRate", "audioSamplingRate"), "kHz")
+    bitrate = None
+    lossy = codec in ("MP3", "AAC", "OPUS", "VORBIS", "OGG VORBIS", "OGG OPUS",
+                      "MP2", "AC3", "EAC3", "WMAV1", "WMAV2", "WMAPRO")
+    if lossy:
+        bitrate = audio_rate(field("bit_rate", "audioBitRate", "audioBitrate", "bitRate", "bitrate"), "kbps")
+    parts = [fmt]
+    if bits and not lossy:
+        parts.append(f"{bits}-bit")
+    if rate:
+        parts.append(f"{rate:g} kHz")
+    # A container alone (M4A, OGG, etc.) does not identify the codec.
+    known = lossy or codec in ("FLAC", "ALAC", "PCM", "APE", "WAVPACK", "TAK", "TTA")
+    return " / ".join(parts), bitrate, lossy, codec if known else None
+
+
+def audio_summary(details):
+    groups = defaultdict(list)
+    for description, bitrate, _, _ in details.values():
+        groups[description].append(bitrate)
+    result = []
+    for description, rates in sorted(groups.items()):
+        if len(groups) > 1:
+            description = f"{len(rates)} × {description}"
+        if all(rates):
+            low, high = min(rates), max(rates)
+            description += f" / {low} kbps" if low == high else f" / {low}–{high} kbps"
+        result.append(description)
+    return ", ".join(result)
+
+
+def scan_audio(file, direct, details):
+    streams = [] if direct else None
+    bits = probe_bits(file, streams) if direct else metadata_bits(file)
+    details[file["id"]] = audio_details(file, bits, streams)
+    # Decoder output depth does not describe the encoded lossy file.
+    return None if details[file["id"]][2] else bits
+
+
+def assess_album(api, album, direct=False, audio=None):
     aid = album["id"]
     query = "?" + urlencode({"albumId": aid})
     tracks = api("track" + query)
@@ -61,7 +148,11 @@ def assess_album(api, album, get_bits=metadata_bits):
             f.get("albumId", aid) != aid for f in files):
         raise ValueError("Lidarr returned tracks from other albums.")
     by_id = {f["id"]: f for f in files}
-    bits_by_id = {fid: get_bits(f) for fid, f in by_id.items()}
+    if len(by_id) != len(files):
+        raise ValueError("Duplicate track file IDs.")
+    if audio is None:
+        audio = {}
+    bits_by_id = {fid: scan_audio(f, direct, audio) for fid, f in by_id.items()}
     missing = sum(t.get("hasFile") is not True or t.get("trackFileId") not in by_id
                   for t in tracks)
     # Account for tracks missing from the API response.
@@ -72,14 +163,19 @@ def assess_album(api, album, get_bits=metadata_bits):
     non24 = sum(bits is not None and bits != 24 for bits in bits_by_id.values())
     unknown = sum(bits is None for bits in bits_by_id.values())
     ok = bool(tracks and files) and not missing and not non24 and not unknown
-    # Mixed albums must contain 24-bit audio and another known bit depth.
-    # Never remove mixed albums with unknown bit depths.
-    mixed = 24 in bits_by_id.values() and non24 > 0 and unknown == 0
+    # Use the same evidence during the scan and immediately before removal.
+    codecs = {codec for _, _, _, codec in audio.values() if codec}
+    depths = set(bits_by_id.values()) - {None}
+    has_lossy = any(lossy for _, _, lossy, _ in audio.values())
+    mixed = len(codecs) > 1 or len(depths) > 1 or (has_lossy and bool(depths))
     manifest = tuple(sorted((fid, f.get("path"), f.get("size"), f.get("dateAdded"),
-                             bits_by_id[fid]) for fid, f in by_id.items()))
-    if any(not entry[1] for entry in manifest):
-        mixed = False
-    return ok, len(tracks), missing, non24, unknown, mixed, manifest
+                             audio[fid][3], bits_by_id[fid]) for fid, f in by_id.items()))
+    # A count discrepancy alone is insufficient evidence for removal.
+    linked = {t.get("trackFileId") for t in tracks if t.get("hasFile") is True}
+    incomplete = (bool(files) and linked == set(by_id)
+                  and any(t.get("hasFile") is False and not t.get("trackFileId") for t in tracks)
+                  and stats.get("trackFileCount", len(files)) == len(files))
+    return ok, len(tracks), missing, non24, unknown, mixed, incomplete, manifest
 
 
 def normalized(value):
@@ -134,14 +230,14 @@ def vinyl_evidence(file, album, verify_files=False):
                 for obj in [info.get("format") or {}, *info.get("streams", [])]:
                     for key, value in (obj.get("tags") or {}).items():
                         if normalized(key).replace(" ", "") in {"source", "media", "medium", "mediatype", "sourcemedia", "originalmedia"} and vinyl_medium(value):
-                            evidence.append(f"bestandstag {key}={value}")
+                            evidence.append(f"file tag {key}={value}")
             except (OSError, ValueError, subprocess.SubprocessError):
                 # Unreadable tags provide no evidence of vinyl.
                 pass
     return tuple(sorted(set(evidence)))
 
 
-def assess_vinyl(api, album, verify_files):
+def assess_vinyl(api, album, verify_files, details=None):
     """Require positive vinyl evidence and a complete file list."""
     aid = album["id"]
     files = api("trackfile?" + urlencode({"albumId": aid}))
@@ -153,22 +249,45 @@ def assess_vinyl(api, album, verify_files):
         (f["id"], f.get("path"), f.get("size"), f.get("dateAdded"),
          vinyl_evidence(f, album, verify_files)) for f in files
     ))
-    if any(row[4] for row in manifest):
+    matched = any(row[4] for row in manifest)
+    if matched:
         expected = (album.get("statistics") or {}).get("trackFileCount")
         if isinstance(expected, int) and expected != len(manifest):
             raise ValueError("Vinyl detected, but file counts differ.")
         if any(not row[1] for row in manifest):
             raise ValueError("Vinyl detected, but some file paths are missing.")
-        return manifest
-    return ()
+    if details is not None:
+        for file in files:
+            scan_audio(file, verify_files, details)
+    return manifest if matched else ()
 
 
 def deletion_config(api):
     config = api("config/mediamanagement")
     recycle = config.get("recycleBin")
-    if not recycle or not os.path.isdir(recycle):
-        raise ValueError("Set up an accessible Lidarr recycle bin before removing files "
-                         "(Settings > Media Management > Recycle Bin).")
+    if not isinstance(recycle, str) or not recycle.strip():
+        raise ValueError("No recycle bin configured in Lidarr. Check Settings > Media Management > Recycle Bin.")
+
+    # Use the server's path syntax. Lidarr's filesystem/type endpoint also
+    # returns "folder" for nonexistent paths, so verify the parent listing.
+    paths = posixpath if recycle.startswith("/") else ntpath
+    folder = paths.normpath(recycle)
+    parent = paths.dirname(folder)
+    if not paths.isabs(folder) or parent == folder:
+        raise ValueError(f"Expected an absolute recycle bin folder path in Lidarr, got {recycle!r}.")
+    query = urlencode({"path": paths.join(parent, "")})
+    try:
+        listing = api("filesystem?" + query)
+    except URLError as exc:
+        raise ValueError(f"Could not check the recycle bin via Lidarr: {recycle!r} ({exc}).") from exc
+    entries = listing.get("directories") if isinstance(listing, dict) else None
+    if not isinstance(entries, list) or not any(
+        isinstance(entry, dict) and isinstance(entry.get("path"), str)
+        and paths.normcase(paths.normpath(entry["path"])) == paths.normcase(folder)
+        for entry in entries
+    ):
+        raise ValueError(f"Lidarr did not list the configured recycle bin {recycle!r}. "
+                         f"Check the server path, mount and permissions for {parent!r}. No files removed for this album.")
     if config.get("autoUnmonitorPreviouslyDownloadedTracks") is not False:
         raise ValueError("Disable 'Unmonitor Deleted Tracks' before removing album files.")
     return recycle
@@ -247,12 +366,34 @@ def monitored_seasons(series):
 
 
 
+def print_report(title, values):
+    print("\n" + "-" * 42)
+    print(title)
+    print("-" * 42)
+    for name, value in values.items():
+        print(f"{name:<30}{value:>12}")
+    print("-" * 42)
+
+
+def scan_report(started, values, errors):
+    minutes, seconds = divmod(int(monotonic() - started), 60)
+    hours, minutes = divmod(minutes, 60)
+    values["Scan errors"] = errors
+    values["Scan duration"] = f"{hours:02}:{minutes:02}:{seconds:02}"
+    print_report("SCAN SUMMARY", values)
+
+
+
 def run_lidarr(api, args):
     mixed_check = args.verify_mixed
     vinyl_check = args.verify_vinyl
-    bit_check = args.verify_24bit or not (mixed_check or vinyl_check)
-    found_mixed = found_vinyl = found_24 = 0
-    get_bits = probe_bits if args.ffprobe else metadata_bits
+    incomplete_check = args.verify_incomplete
+    bit_check = args.verify_24bit or not (mixed_check or vinyl_check or incomplete_check)
+    audio_check = bit_check or mixed_check or incomplete_check
+    started = monotonic()
+    results = dict.fromkeys(("24-BIT", "NOT 24-BIT", "MIXED", "LOSSY",
+                             "INCOMPLETE", "UNKNOWN", "NO AUDIO"), 0)
+    found_vinyl = 0
     has_action = args.remove or args.unmonitor
     print("Read-only scan." if not has_action else
           "Apply changes automatically after scanning." if args.yes else "Confirm changes after scanning.")
@@ -263,99 +404,169 @@ def run_lidarr(api, args):
     print(f"{len(albums)} albums found, {len(monitored)} monitored.")
     print("Source: " + ("files via ffprobe" if args.ffprobe else "Lidarr MediaInfo") + "\n")
     plan = {}
+    incomplete_plan = {}
     mixed_plan = {}
     vinyl_plan = {}
     errors = 0
-    for album in sorted(albums if vinyl_check else monitored, key=lambda a: label(a).casefold()):
+    selected = sorted(albums, key=lambda a: label(a).casefold())
+    monitored_24 = 0
+    for index, album in enumerate(selected, 1):
+        active = album.get("monitored") is True
         name = label(album)
         # Albums without files cannot be complete.
         if not vinyl_check and (album.get("statistics") or {}).get("trackFileCount") == 0:
+            results["NO AUDIO"] += 1
             print(f"NO AUDIO    {name} | no files registered", flush=True)
             continue
         try:
             if vinyl_check:
-                vinyl_manifest = assess_vinyl(api, album, args.ffprobe)
+                progress = f"[{index}/{len(selected)}]"
+                interactive = sys.stdout.isatty()
+                if interactive:
+                    print(f"{progress} Checking vinyl...", end="", flush=True)
+                vinyl_audio = {}
+                try:
+                    vinyl_manifest = assess_vinyl(api, album, args.ffprobe, vinyl_audio)
+                finally:
+                    if interactive:
+                        print("\r" + " " * (len(progress) + 18) + "\r", end="", flush=True)
+                if not vinyl_audio:
+                    print(f"NO AUDIO    {name} | no files registered | {progress}", flush=True)
+                    if audio_check:
+                        results["NO AUDIO"] += 1
+                    continue
+                total = len(vinyl_audio)
+                unit = "file" if total == 1 else "files"
+                result = "VINYL" if vinyl_manifest else "NO VINYL"
+                line = f"{result:11} {name} | {audio_summary(vinyl_audio)} | {total} {unit}"
                 if vinyl_manifest:
                     found_vinyl += 1
+                    evidence = sorted({reason for row in vinyl_manifest for reason in row[4]})
+                    line += " | " + "; ".join(evidence)
                     if args.remove:
                         vinyl_plan[album["id"]] = (name, vinyl_manifest)
-                    action = " | REMOVE ALL FILES" if args.remove else ""
-                    print(f"VINYL       {name} | {len(vinyl_manifest)} files{action}", flush=True)
-                    for _, path, _, _, evidence in vinyl_manifest:
-                        print(f"  {path}" + (f" | {'; '.join(evidence)}" if evidence else " | part of vinyl album"))
-                    if args.remove:
-                        continue
-            if not (bit_check or mixed_check):
-                continue
-            if album.get("monitored") is not True:
+                        line += " | REMOVE ALL FILES"
+                print(f"{line} | {progress}", flush=True)
+                if vinyl_manifest and args.remove:
+                    for _, path, *_ in vinyl_manifest:
+                        print(f"  {path}", flush=True)
+            if not audio_check:
                 continue
             if (album.get("statistics") or {}).get("trackFileCount") == 0:
+                results["NO AUDIO"] += 1
                 print(f"NO AUDIO    {name} | no files registered", flush=True)
                 continue
-            ok, count, missing, non24, unknown, mixed, manifest = assess_album(api, album, get_bits)
+            audio = {}
+            ok, count, missing, non24, unknown, mixed, incomplete, manifest = assess_album(
+                api, album, args.ffprobe, audio)
         except (URLError, ValueError, KeyError, TypeError) as exc:
             print(f"ERROR: {name}: {exc}")
             errors += 1
             continue
+        depths = [row[-1] for row in manifest]
+        vinyl_removal = album["id"] in vinyl_plan
+        can_change = active and not vinyl_removal
         if ok:
-            found_24 += 1
-            action = ""
-            if bit_check and args.unmonitor:
+            results["24-BIT"] += 1
+            monitored_24 += int(active)
+        if ok and (not mixed or not mixed_check):
+            action = " | Monitored" if active else " | Unmonitored"
+            if can_change and bit_check and args.unmonitor:
                 plan[album["id"]] = name
                 action = " | UNMONITOR planned"
-            print(f"24-BIT      {name} | {count} tracks, complete{action}", flush=True)
+            print(f"24-BIT      {name} | {audio_summary(audio)} | {count} tracks, complete{action}", flush=True)
             continue
 
-        depths = [row[-1] for row in manifest]
-        details = [f"{depths.count(bits)} × {bits}-bit"
-                   for bits in sorted(set(depths) - {None}, reverse=True)]
-        if unknown:
-            details.append(f"{unknown} with unknown bit depth")
+        details = [audio_summary(audio)] if audio else ["no audio files"]
+        lossy_count = sum(lossy for _, _, lossy, _ in audio.values())
+        unknown_depth = unknown - lossy_count
+        if unknown_depth:
+            details.append(f"{unknown_depth} with unknown bit depth")
         if missing:
             details.append(f"{missing} missing tracks")
         if not count:
             details.append("no tracks registered")
-        if mixed:
-            found_mixed += 1
-            if mixed_check and args.remove:
-                mixed_plan[album["id"]] = (name, manifest)
+        if not active:
+            details.append("Unmonitored")
+        clear_incomplete = incomplete_check and incomplete
+        clear_mixed = mixed_check and mixed
+        if can_change and (clear_incomplete or clear_mixed) and args.remove:
+            if all(row[1] for row in manifest):
+                selected_plan = incomplete_plan if clear_incomplete else mixed_plan
+                selected_plan[album["id"]] = (name, manifest)
                 details.append("REMOVE ALL FILES")
-        if mixed:
+            else:
+                details.append("NOT REMOVED: missing file path")
+        elif can_change and ok and bit_check and args.unmonitor:
+            plan[album["id"]] = name
+            details.append("UNMONITOR planned")
+        if clear_incomplete:
+            status = "INCOMPLETE"
+            if mixed:
+                details.append("MIXED")
+                results["MIXED"] += 1
+        elif incomplete_check and not manifest:
+            status = "NO AUDIO"
+        elif mixed:
             status = "MIXED"
         elif not count or missing or not manifest:
             status = "INCOMPLETE"
-        elif unknown:
+        elif lossy_count == len(manifest):
+            status = "LOSSY"
+            unit = "file" if lossy_count == 1 else "files"
+            details[0] += f" | {lossy_count} {unit}"
+        elif unknown_depth or 24 in depths:
             status = "UNKNOWN"
         else:
-            status = "NOT 24-BIT" if 24 not in depths else "UNCERTAIN"
+            status = "NOT 24-BIT"
+        results[status] += 1
         print(f"{status:11} {name} | {', '.join(details)}", flush=True)
-        if mixed_check and mixed:
-            for _, path, _, _, bits in manifest:
-                print(f"  {bits}-bit | {path}")
+        if clear_mixed or clear_incomplete:
+            for fid, path, *_ in manifest:
+                print(f"  {audio[fid][0]} | {path}")
 
-    print(f"\nFound: {found_24} complete 24-bit albums, {found_mixed} mixed albums, {found_vinyl} vinyl albums.")
-    print(f"Plan: {len(plan)} albums to unmonitor, "
-          f"{sum(len(m) for _, m in mixed_plan.values()) + sum(len(m) for _, m in vinyl_plan.values())} files to remove, "
-          f"{errors} scan errors. "
-          f"{len(albums) - len(monitored)} albums already unmonitored.")
+    summary = {
+        "Total albums": len(albums),
+        "Monitored": len(monitored),
+        "Unmonitored": len(albums) - len(monitored),
+        "Albums scanned": len(selected),
+    }
+    if audio_check:
+        summary["Audio results"] = len(selected) - errors
+        summary.update(results)
+        summary["24-BIT monitored"] = monitored_24
+        summary["24-BIT unmonitored"] = results["24-BIT"] - monitored_24
+    if vinyl_check:
+        summary["VINYL (separate check)"] = found_vinyl
+    scan_report(started, summary, errors)
     if not has_action:
         print("No changes made.")
         return int(bool(errors))
     if errors:
         print("Stopped due to scan errors. No changes made.")
         return 1
-    if not plan and not mixed_plan and not vinyl_plan:
+    removals = {"VINYL": vinyl_plan, "INCOMPLETE": incomplete_plan, "MIXED": mixed_plan}
+    has_removals = any(removals.values())
+    if not plan and not has_removals:
         print("No changes needed.")
         return 0
-    if mixed_plan or vinyl_plan:
+    print_report("PLANNED CHANGES", {
+        "Albums to unmonitor": len(plan),
+        "Incomplete albums to clear": len(incomplete_plan),
+        "Mixed albums to clear": len(mixed_plan),
+        "Vinyl albums to clear": len(vinyl_plan),
+        "Files to remove": sum(len(files) for group in removals.values()
+                               for _, files in group.values()),
+    })
+    if has_removals:
         recycle = deletion_config(api)
         print(f"Lidarr recycle bin: {recycle}")
-        print("WARNING: All files in the listed mixed and vinyl albums will be removed, "
+        print("WARNING: All files in the albums marked REMOVE ALL FILES will be removed, "
               "including 24-bit tracks. Album monitoring will be enabled.")
     if plan and not args.yes and input("Type YES to stop monitoring the listed 24-bit albums: ").strip() != "YES":
         print("Cancelled. No changes made.")
         return 0
-    if (mixed_plan or vinyl_plan) and not args.yes and input("Type DELETE to remove all files from the listed mixed and vinyl albums: ").strip() != "DELETE":
+    if has_removals and not args.yes and input("Type REMOVE to confirm removal of all files from the albums marked REMOVE ALL FILES: ").strip() != "REMOVE":
         print("Cancelled. No changes made.")
         return 0
 
@@ -363,10 +574,26 @@ def run_lidarr(api, args):
         print("Automatic confirmation enabled (--yes).")
 
     changed = 0
+    cleared = []
+
+    def confirmed_changes():
+        print_report("CONFIRMED CHANGES", {
+            "Albums unmonitored": changed,
+            "Incomplete albums cleared": sum(kind == "INCOMPLETE" for kind, _, _ in cleared),
+            "Mixed albums cleared": sum(kind == "MIXED" for kind, _, _ in cleared),
+            "Vinyl albums cleared": sum(kind == "VINYL" for kind, _, _ in cleared),
+            "Files removed": sum(total for _, _, total in cleared),
+        })
+        if cleared:
+            print("FILES REMOVED BY ALBUM")
+            for kind, album_name, total in cleared:
+                unit = "file" if total == 1 else "files"
+                print(f"{kind:11} {album_name} | {total} {unit}")
+
     for aid, name in plan.items():
         try:
             current = api(f"album/{aid}")
-            if current.get("monitored") is not True or not assess_album(api, current, get_bits)[0]:
+            if current.get("monitored") is not True or not assess_album(api, current, args.ffprobe)[0]:
                 print(f"UNCHANGED: {name} (status or files changed)")
                 continue
             if args.remove and vinyl_check and assess_vinyl(api, current, args.ffprobe):
@@ -381,14 +608,13 @@ def run_lidarr(api, args):
             print(f"UPDATED: {name}")
         except (URLError, ValueError, KeyError, TypeError) as exc:
             print(f"ERROR in {name}: {exc}\nStopped. Check the album in Lidarr.", file=sys.stderr)
-            print(f"Changes confirmed: {changed} albums.")
+            confirmed_changes()
             return 1
-    deleted_albums = 0
-    deleted_files = 0
-    deleted_vinyl = 0
-    deletion_plan = [(aid, name, manifest, True) for aid, (name, manifest) in vinyl_plan.items()]
-    deletion_plan += [(aid, name, manifest, False) for aid, (name, manifest) in mixed_plan.items()]
-    for aid, name, planned_manifest, is_vinyl in deletion_plan:
+
+    deletion_plan = [(aid, name, manifest, kind) for kind, group in removals.items()
+                     for aid, (name, manifest) in group.items()]
+    for aid, name, planned_manifest, kind in deletion_plan:
+        is_vinyl = kind == "VINYL"
         try:
             # Check settings, album details and the full file list again
             # before removing any files.
@@ -404,7 +630,8 @@ def run_lidarr(api, args):
                 manifest = assess_vinyl(api, current, args.ffprobe)
                 eligible = bool(manifest)
             else:
-                _, _, _, _, _, eligible, manifest = assess_album(api, current, get_bits)
+                _, _, _, _, _, mixed, incomplete, manifest = assess_album(api, current, args.ffprobe)
+                eligible = incomplete if kind == "INCOMPLETE" else mixed
             if not eligible or manifest != planned_manifest:
                 print(f"NOT REMOVED: {name} (files changed)")
                 continue
@@ -415,28 +642,26 @@ def run_lidarr(api, args):
             remaining = api("trackfile?" + urlencode({"albumId": aid}))
             if not isinstance(remaining, list) or remaining:
                 raise ValueError("Could not confirm removal of all files. Check the album and recycle bin.")
+            cleared.append((kind, name, len(ids)))
             # Restore album monitoring if needed.
             verified = api(f"album/{aid}")
             if verified.get("monitored") is not True:
                 api("album/monitor", "PUT", {"albumIds": [aid], "monitored": True})
                 if api(f"album/{aid}").get("monitored") is not True:
                     raise ValueError("Could not verify monitoring status after removal.")
-            deleted_albums += 1
-            deleted_vinyl += int(is_vinyl)
-            deleted_files += len(ids)
             print(f"REMOVED: {name} | {len(ids)} files, album monitoring enabled")
         except (URLError, ValueError, KeyError, TypeError) as exc:
             print(f"ERROR in {name}: {exc}\nStopped. Check the album in Lidarr and the recycle bin.", file=sys.stderr)
-            print(f"Confirmed: {changed} unmonitored albums and {deleted_files} files removed.")
+            confirmed_changes()
             return 1
-    print(f"\nDone: {changed} albums unmonitored, {deleted_files} files removed "
-          f"from {deleted_albums - deleted_vinyl} mixed albums and {deleted_vinyl} vinyl albums (monitoring enabled).")
+    confirmed_changes()
     return 0
 
 
 def run_sonarr(api, args):
 
-    found_seasons = found_ended = 0
+    started = monotonic()
+    season_count = found_seasons = found_ended = incomplete_ended = 0
     has_action = args.unmonitor
     print("Read-only scan." if not has_action else
           "Apply changes automatically after scanning." if args.yes else "Confirm changes after scanning.")
@@ -456,6 +681,7 @@ def run_sonarr(api, args):
             print(f"ERROR: {title}: {exc}")
             errors += 1
             continue
+        season_count += len(rows)
         target = set()
         active = series.get("monitored") is True
         print(f"{title} | series " + ("Monitored" if active else "Unmonitored"))
@@ -477,14 +703,24 @@ def run_sonarr(api, args):
             label = "UNMONITOR" if whole else "MATCH"
             print(f"{label:11} {title} | complete ended series with HDR + Atmos")
         elif is_ended(series):
+            incomplete_ended += 1
             print(f"KEEP SERIES {title} | One or more seasons failed the check")
         if target or whole:
             plan[series["id"]] = (title, target, whole)
 
     count = sum(len(seasons) for _, seasons, _ in plan.values())
     whole_count = sum(whole for _, _, whole in plan.values())
-    print(f"\nFound: {found_seasons} matching seasons, {found_ended} complete ended series.")
-    print(f"Plan: {count} seasons and {whole_count} series to unmonitor. Scan errors: {errors}.")
+    monitored_count = sum(s.get("monitored") is True for s in all_series)
+    scan_report(started, {
+        "Total series": len(all_series),
+        "Monitored": monitored_count,
+        "Unmonitored": len(all_series) - monitored_count,
+        "Seasons scanned": season_count,
+        "HDR + Atmos": found_seasons,
+        "No match": season_count - found_seasons,
+        "Complete ended series": found_ended,
+        "Incomplete ended series": incomplete_ended,
+    }, errors)
     if not has_action:
         print("No changes made.")
         return 0 if not errors else 1
@@ -494,6 +730,10 @@ def run_sonarr(api, args):
     if not plan:
         print("No changes needed.")
         return 0
+    print_report("PLANNED CHANGES", {
+        "Seasons to unmonitor": count,
+        "Series to unmonitor": whole_count,
+    })
     if args.yes:
         print("Automatic confirmation enabled (--yes).")
     elif input("Type YES to stop monitoring the listed seasons or series: ").strip() != "YES":
@@ -502,6 +742,13 @@ def run_sonarr(api, args):
 
     changed = 0
     changed_whole = 0
+
+    def confirmed_changes():
+        print_report("CONFIRMED CHANGES", {
+            "Seasons unmonitored": changed,
+            "Series unmonitored": changed_whole,
+        })
+
     for series_id, (title, planned, planned_whole) in plan.items():
         # Refresh the series before making changes.
         try:
@@ -541,9 +788,9 @@ def run_sonarr(api, args):
                 print(f"SERIES OFF: {title} (entire series unmonitored)")
         except (URLError, ValueError, KeyError, TypeError) as exc:
             print(f"ERROR in {title}: {exc}\nStopped. Check this series in Sonarr.", file=sys.stderr)
-            print(f"Changes confirmed: {changed} seasons and {changed_whole} series.")
+            confirmed_changes()
             return 1
-    print(f"\nDone: unmonitored and verified {changed} seasons and {changed_whole} ended series.")
+    confirmed_changes()
     return 0
 
 
@@ -556,13 +803,14 @@ def options(parser, name):
     actions = parser.add_argument_group("Actions")
     settings = parser.add_argument_group("Settings")
     if name == "lidarr":
-        flag(checks, "--verify-24bit", "Find complete 24-bit albums (default).")
-        flag(checks, "--verify-mixed", "Find albums with both 24-bit audio and another known bit depth.")
+        flag(checks, "--verify-24bit", "Check all albums for complete 24-bit audio, including unmonitored albums (default).")
+        flag(checks, "--verify-incomplete", "Find partially downloaded albums. With --remove, clear monitored albums with confirmed missing tracks.")
+        flag(checks, "--verify-mixed", "Check all albums for different codecs, different bit depths, or both lossy files and files with a known bit depth.")
         flag(checks, "--verify-vinyl", "Find vinyl sources, including unmonitored albums.")
         flag(actions, "--unmonitor", "Stop monitoring complete albums found by --verify-24bit.")
-        flag(actions, "--remove", "Remove all files, including 24-bit tracks, from albums matched by --verify-mixed or --verify-vinyl. Keep album monitoring on.")
+        flag(actions, "--remove", "Remove all files from selected incomplete, mixed or vinyl albums. Removal takes priority over --unmonitor.")
         flag(settings, "--ffprobe", "Read files directly with ffprobe.", "--verify-files")
-        parser.epilog = "Example: %(prog)s --verify-mixed --remove. Removal requires a Lidarr recycle bin. When both checks are selected, --remove applies to both groups."
+        parser.epilog = "Example: %(prog)s --verify-mixed --remove. Removal requires a Lidarr recycle bin. Removal applies to all selected removal checks."
     else:
         flag(checks, "--verify-hdr-atmos", "Check monitored and unmonitored seasons for HDR and Atmos. Skip season 0.")
         flag(actions, "--unmonitor", "Stop monitoring matching seasons and ended series where every regular season qualifies.")
@@ -609,8 +857,8 @@ def main():
         if args.service == "sonarr" and not args.verify_hdr_atmos:
             parser.error("--unmonitor requires --verify-hdr-atmos.")
     if args.service == "lidarr":
-        if args.remove and not (args.verify_mixed or args.verify_vinyl):
-            parser.error("--remove requires --verify-mixed and/or --verify-vinyl.")
+        if args.remove and not (args.verify_incomplete or args.verify_mixed or args.verify_vinyl):
+            parser.error("--remove requires --verify-incomplete, --verify-mixed or --verify-vinyl.")
         if args.ffprobe and not shutil.which("ffprobe"):
             parser.error("--ffprobe requires ffprobe (part of FFmpeg).")
         service, url, version, run = "Lidarr", args.url, "v1", run_lidarr
