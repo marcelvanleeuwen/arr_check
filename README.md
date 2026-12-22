@@ -37,6 +37,21 @@ python3 arr_check.py lidarr --verify-mixed --remove
 
 Before removing files, set a **Recycle Bin** folder in Lidarr under **Settings > Media Management** and turn off **Unmonitor Deleted Tracks**. The script must be able to access the recycle bin at the same path.
 
+### Scan results
+
+| Result | Meaning |
+| --- | --- |
+| `24-BIT` | The album is complete and all files are 24-bit. |
+| `MIXED` | The album contains 24-bit files and files of another known bit depth. Tracks may still be missing. |
+| `NOT 24-BIT` | None of the files are 24-bit. |
+| `INCOMPLETE` | Tracks or files are missing. |
+| `UNKNOWN` | The scan could not determine the bit depth of one or more files. |
+| `UNCERTAIN` | The bit depths differ, but a missing file path prevents a confirmed mixed result. |
+| `NO AUDIO` | Lidarr reports no audio files for the album. |
+| `VINYL` | At least one file shows signs of a vinyl source. |
+| `UNMONITOR planned` | The script plans to stop monitoring this album. |
+| `REMOVE ALL FILES` | The script plans to remove every file in this album. |
+
 ## Sonarr
 
 | Option | What it does |
@@ -50,6 +65,15 @@ Every episode must have a file, and Sonarr must report both HDR and Dolby Atmos 
 python3 arr_check.py sonarr --verify-hdr-atmos --unmonitor
 ```
 
+### Scan results
+
+| Result | Meaning |
+| --- | --- |
+| `MATCH` | The season or ended series passes the HDR and Atmos check. |
+| `NO MATCH` | The season is empty, episodes are missing, or a file lacks confirmed HDR or Atmos. |
+| `KEEP SERIES` | The ended series failed the full check. Individual seasons may still qualify. |
+| `UNMONITOR` | The script plans to stop monitoring this season or series. |
+
 ## Shared options
 
 | Option | What it does |
@@ -58,4 +82,4 @@ python3 arr_check.py sonarr --verify-hdr-atmos --unmonitor
 | `--yes`, `-y` | Skip all confirmations, including file removal. |
 | `--help`, `-h` | Show help for the selected service. |
 
-Always include the matching `--verify-*` option when using an action. Prompts are in Dutch. Type `JA` to stop monitoring or `VERWIJDER` to remove files. Any other answer cancels the operation.
+Always include the matching `--verify-*` option when using an action. Type `YES` to stop monitoring or `DELETE` to remove files. Any other answer cancels the operation.
