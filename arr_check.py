@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Lidarr for 24-bit audio and Sonarr for HDR and Dolby Atmos. Read-only by default."""
 from collections import defaultdict
+from http.client import HTTPException
 from time import monotonic
 import argparse
 from getpass import getpass
@@ -14,7 +15,17 @@ import subprocess
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+# Network, HTTP and response errors that count as a failed API call.
+API_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Refuse redirects so the API key is never sent to another address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise URLError(f"HTTP {code} redirect to {newurl} refused. Set --url to the final server address.")
 
 
 def parse_bits(value):
@@ -407,11 +418,14 @@ def run_lidarr(api, args):
     incomplete_plan = {}
     mixed_plan = {}
     vinyl_plan = {}
+    vinyl_found = set()
     errors = 0
     selected = sorted(albums, key=lambda a: label(a).casefold())
     monitored_24 = 0
     for index, album in enumerate(selected, 1):
         active = album.get("monitored") is True
+        # The apply step checks the artist again; skip known unmonitored artists here.
+        artist_off = (album.get("artist") or {}).get("monitored") is False
         name = label(album)
         # Albums without files cannot be complete.
         if not vinyl_check and (album.get("statistics") or {}).get("trackFileCount") == 0:
@@ -444,10 +458,14 @@ def run_lidarr(api, args):
                     evidence = sorted({reason for row in vinyl_manifest for reason in row[4]})
                     line += " | " + "; ".join(evidence)
                     if args.remove:
-                        vinyl_plan[album["id"]] = (name, vinyl_manifest)
-                        line += " | REMOVE ALL FILES"
+                        vinyl_found.add(album["id"])
+                        if artist_off:
+                            line += " | NOT REMOVED: artist unmonitored"
+                        else:
+                            vinyl_plan[album["id"]] = (name, vinyl_manifest)
+                            line += " | REMOVE ALL FILES"
                 print(f"{line} | {progress}", flush=True)
-                if vinyl_manifest and args.remove:
+                if album["id"] in vinyl_plan:
                     for _, path, *_ in vinyl_manifest:
                         print(f"  {path}", flush=True)
             if not audio_check:
@@ -459,12 +477,12 @@ def run_lidarr(api, args):
             audio = {}
             ok, count, missing, non24, unknown, mixed, incomplete, manifest = assess_album(
                 api, album, args.ffprobe, audio)
-        except (URLError, ValueError, KeyError, TypeError) as exc:
+        except API_ERRORS as exc:
             print(f"ERROR: {name}: {exc}")
             errors += 1
             continue
         depths = [row[-1] for row in manifest]
-        vinyl_removal = album["id"] in vinyl_plan
+        vinyl_removal = album["id"] in vinyl_found
         can_change = active and not vinyl_removal
         if ok:
             results["24-BIT"] += 1
@@ -472,7 +490,7 @@ def run_lidarr(api, args):
         if ok and (not mixed or not mixed_check):
             action = " | Monitored" if active else " | Unmonitored"
             if can_change and bit_check and args.unmonitor:
-                plan[album["id"]] = name
+                plan[album["id"]] = (name, manifest)
                 action = " | UNMONITOR planned"
             print(f"24-BIT      {name} | {audio_summary(audio)} | {count} tracks, complete{action}", flush=True)
             continue
@@ -491,14 +509,16 @@ def run_lidarr(api, args):
         clear_incomplete = incomplete_check and incomplete
         clear_mixed = mixed_check and mixed
         if can_change and (clear_incomplete or clear_mixed) and args.remove:
-            if all(row[1] for row in manifest):
+            if artist_off:
+                details.append("NOT REMOVED: artist unmonitored")
+            elif all(row[1] for row in manifest):
                 selected_plan = incomplete_plan if clear_incomplete else mixed_plan
                 selected_plan[album["id"]] = (name, manifest)
                 details.append("REMOVE ALL FILES")
             else:
                 details.append("NOT REMOVED: missing file path")
         elif can_change and ok and bit_check and args.unmonitor:
-            plan[album["id"]] = name
+            plan[album["id"]] = (name, manifest)
             details.append("UNMONITOR planned")
         if clear_incomplete:
             status = "INCOMPLETE"
@@ -590,70 +610,80 @@ def run_lidarr(api, args):
                 unit = "file" if total == 1 else "files"
                 print(f"{kind:11} {album_name} | {total} {unit}")
 
-    for aid, name in plan.items():
-        try:
-            current = api(f"album/{aid}")
-            if current.get("monitored") is not True or not assess_album(api, current, args.ffprobe)[0]:
-                print(f"UNCHANGED: {name} (status or files changed)")
-                continue
-            if args.remove and vinyl_check and assess_vinyl(api, current, args.ffprobe):
-                print(f"UNCHANGED: {name} (vinyl detected since scan)")
-                continue
-            # Use the monitoring endpoint to preserve other album and artist settings.
-            api("album/monitor", "PUT", {"albumIds": [aid], "monitored": False})
-            verified = api(f"album/{aid}")
-            if verified.get("monitored") is not False:
-                raise ValueError("Could not verify monitoring status after saving.")
-            changed += 1
-            print(f"UPDATED: {name}")
-        except (URLError, ValueError, KeyError, TypeError) as exc:
-            print(f"ERROR in {name}: {exc}\nStopped. Check the album in Lidarr.", file=sys.stderr)
-            confirmed_changes()
-            return 1
+    in_progress = None
+    try:
+        for aid, (name, planned_manifest) in plan.items():
+            in_progress = name
+            try:
+                current = api(f"album/{aid}")
+                ok, *_, manifest = assess_album(api, current, args.ffprobe)
+                if current.get("monitored") is not True or not ok or manifest != planned_manifest:
+                    print(f"UNCHANGED: {name} (status or files changed)")
+                    continue
+                if args.remove and vinyl_check and assess_vinyl(api, current, args.ffprobe):
+                    print(f"UNCHANGED: {name} (vinyl detected since scan)")
+                    continue
+                # Use the monitoring endpoint to preserve other album and artist settings.
+                api("album/monitor", "PUT", {"albumIds": [aid], "monitored": False})
+                verified = api(f"album/{aid}")
+                if verified.get("monitored") is not False:
+                    raise ValueError("Could not verify monitoring status after saving.")
+                changed += 1
+                print(f"UPDATED: {name}")
+            except API_ERRORS as exc:
+                print(f"ERROR in {name}: {exc}\nStopped. Check the album in Lidarr.", file=sys.stderr)
+                confirmed_changes()
+                return 1
 
-    deletion_plan = [(aid, name, manifest, kind) for kind, group in removals.items()
-                     for aid, (name, manifest) in group.items()]
-    for aid, name, planned_manifest, kind in deletion_plan:
-        is_vinyl = kind == "VINYL"
-        try:
-            # Check settings, album details and the full file list again
-            # before removing any files.
-            current = api(f"album/{aid}")
-            if not is_vinyl and current.get("monitored") is not True:
-                print(f"NOT REMOVED: {name} (album no longer monitored)")
-                continue
-            current_artist = api(f"artist/{current['artistId']}")
-            if current_artist.get("monitored") is not True:
-                print(f"NOT REMOVED: {name} (artist is unmonitored)")
-                continue
-            if is_vinyl:
-                manifest = assess_vinyl(api, current, args.ffprobe)
-                eligible = bool(manifest)
-            else:
-                _, _, _, _, _, mixed, incomplete, manifest = assess_album(api, current, args.ffprobe)
-                eligible = incomplete if kind == "INCOMPLETE" else mixed
-            if not eligible or manifest != planned_manifest:
-                print(f"NOT REMOVED: {name} (files changed)")
-                continue
-            if deletion_config(api) != recycle:
-                raise ValueError("The recycle bin changed after confirmation.")
-            ids = [row[0] for row in manifest]
-            api("trackfile/bulk", "DELETE", {"trackFileIds": ids})
-            remaining = api("trackfile?" + urlencode({"albumId": aid}))
-            if not isinstance(remaining, list) or remaining:
-                raise ValueError("Could not confirm removal of all files. Check the album and recycle bin.")
-            cleared.append((kind, name, len(ids)))
-            # Restore album monitoring if needed.
-            verified = api(f"album/{aid}")
-            if verified.get("monitored") is not True:
-                api("album/monitor", "PUT", {"albumIds": [aid], "monitored": True})
-                if api(f"album/{aid}").get("monitored") is not True:
-                    raise ValueError("Could not verify monitoring status after removal.")
-            print(f"REMOVED: {name} | {len(ids)} files, album monitoring enabled")
-        except (URLError, ValueError, KeyError, TypeError) as exc:
-            print(f"ERROR in {name}: {exc}\nStopped. Check the album in Lidarr and the recycle bin.", file=sys.stderr)
-            confirmed_changes()
-            return 1
+        deletion_plan = [(aid, name, manifest, kind) for kind, group in removals.items()
+                         for aid, (name, manifest) in group.items()]
+        for aid, name, planned_manifest, kind in deletion_plan:
+            in_progress = name
+            is_vinyl = kind == "VINYL"
+            try:
+                # Check settings, album details and the full file list again
+                # before removing any files.
+                current = api(f"album/{aid}")
+                if not is_vinyl and current.get("monitored") is not True:
+                    print(f"NOT REMOVED: {name} (album no longer monitored)")
+                    continue
+                current_artist = api(f"artist/{current['artistId']}")
+                if current_artist.get("monitored") is not True:
+                    print(f"NOT REMOVED: {name} (artist is unmonitored)")
+                    continue
+                if is_vinyl:
+                    manifest = assess_vinyl(api, current, args.ffprobe)
+                    eligible = bool(manifest)
+                else:
+                    _, _, _, _, _, mixed, incomplete, manifest = assess_album(api, current, args.ffprobe)
+                    eligible = incomplete if kind == "INCOMPLETE" else mixed
+                if not eligible or manifest != planned_manifest:
+                    print(f"NOT REMOVED: {name} (files changed)")
+                    continue
+                if deletion_config(api) != recycle:
+                    raise ValueError("The recycle bin changed after confirmation.")
+                ids = [row[0] for row in manifest]
+                api("trackfile/bulk", "DELETE", {"trackFileIds": ids})
+                remaining = api("trackfile?" + urlencode({"albumId": aid}))
+                if not isinstance(remaining, list) or remaining:
+                    raise ValueError("Could not confirm removal of all files. Check the album and recycle bin.")
+                cleared.append((kind, name, len(ids)))
+                # Restore album monitoring if needed.
+                verified = api(f"album/{aid}")
+                if verified.get("monitored") is not True:
+                    api("album/monitor", "PUT", {"albumIds": [aid], "monitored": True})
+                    if api(f"album/{aid}").get("monitored") is not True:
+                        raise ValueError("Could not verify monitoring status after removal.")
+                print(f"REMOVED: {name} | {len(ids)} files, album monitoring enabled")
+            except API_ERRORS as exc:
+                print(f"ERROR in {name}: {exc}\nStopped. Check the album in Lidarr and the recycle bin.", file=sys.stderr)
+                confirmed_changes()
+                return 1
+    except KeyboardInterrupt:
+        print(f"\nInterrupted at or after {in_progress}. Check this album in Lidarr"
+              " (files, monitoring and recycle bin).", file=sys.stderr)
+        confirmed_changes()
+        return 130
     confirmed_changes()
     return 0
 
@@ -718,7 +748,7 @@ def scan_before(api, args, series_list, started):
             newer += 1
             try:
                 target, whole, matched = monitor_targets(api, series)
-            except (URLError, ValueError, KeyError, TypeError) as exc:
+            except API_ERRORS as exc:
                 newer_errors += 1
                 print(f"ERROR: {title}: {exc}")
                 continue
@@ -745,7 +775,7 @@ def scan_before(api, args, series_list, started):
                 incomplete += 1
                 print(f"SKIP        {title} ({year}) | incomplete or no files, all seasons unchanged", flush=True)
                 continue
-        except (URLError, ValueError, KeyError, TypeError) as exc:
+        except API_ERRORS as exc:
             errors += 1
             print(f"ERROR: {title}: {exc}")
             continue
@@ -793,7 +823,7 @@ def run_sonarr(api, args):
         try:
             rows = assess_series(api, series)
             monitored = monitored_seasons(series)
-        except (URLError, ValueError, KeyError, TypeError) as exc:
+        except API_ERRORS as exc:
             print(f"ERROR: {title}: {exc}")
             errors += 1
             continue
@@ -865,62 +895,69 @@ def apply_sonarr_plan(api, args, plan, errors):
         print("Cancelled. No changes made.")
         return 0
 
-    for series_id, (title, planned, planned_whole, enable) in plan.items():
-        # Refresh the series before making changes.
-        try:
-            current = api(f"series/{series_id}")
-            original_status = current.get("monitored")
-            if enable:
-                year = series_year(current)
-                now_eligible, whole, _ = monitor_targets(api, current)
-                if (year is None or year < args.verify_before or whole != planned_whole
-                        or now_eligible - planned):
-                    print(f"UNCHANGED: {title} year, quality or monitoring settings changed.")
+    in_progress = None
+    try:
+        for series_id, (title, planned, planned_whole, enable) in plan.items():
+            in_progress = title
+            # Refresh the series before making changes.
+            try:
+                current = api(f"series/{series_id}")
+                original_status = current.get("monitored")
+                if enable:
+                    year = series_year(current)
+                    now_eligible, whole, _ = monitor_targets(api, current)
+                    if (year is None or year < args.verify_before or whole != planned_whole
+                            or now_eligible - planned):
+                        print(f"UNCHANGED: {title} year, quality or monitoring settings changed.")
+                        continue
+                elif original_status is not True:
+                    print(f"UNCHANGED: {title} is no longer monitored.")
                     continue
-            elif original_status is not True:
-                print(f"UNCHANGED: {title} is no longer monitored.")
-                continue
-            elif args.verify_before is not None:
-                now_eligible, still_ended = earlier_series_targets(current, args.verify_before)
-                if not still_ended or now_eligible - planned or not fully_downloaded(api, current):
-                    print(f"UNCHANGED: {title} no longer qualifies or the season list changed.")
+                elif args.verify_before is not None:
+                    now_eligible, still_ended = earlier_series_targets(current, args.verify_before)
+                    if not still_ended or now_eligible - planned or not fully_downloaded(api, current):
+                        print(f"UNCHANGED: {title} no longer qualifies or the season list changed.")
+                        continue
+                    whole = planned_whole
+                else:
+                    rows = assess_series(api, current)
+                    now_eligible = {n for n, ok, *_ in rows if ok} & monitored_seasons(current)
+                    whole = planned_whole and complete_series(current, rows)
+                target = planned & now_eligible
+                for number in sorted(planned - target):
+                    print(f"UNCHANGED: {title} S{number:02d} (status or files changed)")
+                if planned_whole and not whole:
+                    print(f"KEEP SERIES: {title} (status or files changed)")
+                if not target and not whole:
                     continue
-                whole = planned_whole
-            else:
-                rows = assess_series(api, current)
-                now_eligible = {n for n, ok, *_ in rows if ok} & monitored_seasons(current)
-                whole = planned_whole and complete_series(current, rows)
-            target = planned & now_eligible
-            for number in sorted(planned - target):
-                print(f"UNCHANGED: {title} S{number:02d} (status or files changed)")
-            if planned_whole and not whole:
-                print(f"KEEP SERIES: {title} (status or files changed)")
-            if not target and not whole:
-                continue
-            original_flags = {s["seasonNumber"]: s["monitored"] for s in current["seasons"]}
-            for season in current["seasons"]:
-                if season["seasonNumber"] in target:
-                    season["monitored"] = enable
-            if whole:
-                current["monitored"] = enable
-            api(f"series/{series_id}", "PUT", current)
-            verified = api(f"series/{series_id}")
-            flags = {s["seasonNumber"]: s["monitored"] for s in verified["seasons"]}
-            expected = {n: (enable if n in target else flag) for n, flag in original_flags.items()}
-            expected_status = enable if whole else original_status
-            if verified.get("monitored") != expected_status or any(flags.get(n) != v for n, v in expected.items()):
-                raise ValueError("Saved settings differ from the plan. Check the series in Sonarr.")
-            action = "monitored" if enable else "unmonitored"
-            confirmed[f"Seasons {action}"] += len(target)
-            confirmed[f"Series {action}"] += int(whole)
-            if target:
-                print(f"UPDATED: {title}: " + ", ".join(f"S{n:02d}" for n in sorted(target)))
-            if whole:
-                print(f"UPDATED: {title} | series {action}")
-        except (URLError, ValueError, KeyError, TypeError) as exc:
-            print(f"ERROR in {title}: {exc}\nStopped. Check this series in Sonarr.", file=sys.stderr)
-            print_report("CONFIRMED CHANGES", confirmed)
-            return 1
+                original_flags = {s["seasonNumber"]: s["monitored"] for s in current["seasons"]}
+                for season in current["seasons"]:
+                    if season["seasonNumber"] in target:
+                        season["monitored"] = enable
+                if whole:
+                    current["monitored"] = enable
+                api(f"series/{series_id}", "PUT", current)
+                verified = api(f"series/{series_id}")
+                flags = {s["seasonNumber"]: s["monitored"] for s in verified["seasons"]}
+                expected = {n: (enable if n in target else flag) for n, flag in original_flags.items()}
+                expected_status = enable if whole else original_status
+                if verified.get("monitored") != expected_status or any(flags.get(n) != v for n, v in expected.items()):
+                    raise ValueError("Saved settings differ from the plan. Check the series in Sonarr.")
+                action = "monitored" if enable else "unmonitored"
+                confirmed[f"Seasons {action}"] += len(target)
+                confirmed[f"Series {action}"] += int(whole)
+                if target:
+                    print(f"UPDATED: {title}: " + ", ".join(f"S{n:02d}" for n in sorted(target)))
+                if whole:
+                    print(f"UPDATED: {title} | series {action}")
+            except API_ERRORS as exc:
+                print(f"ERROR in {title}: {exc}\nStopped. Check this series in Sonarr.", file=sys.stderr)
+                print_report("CONFIRMED CHANGES", confirmed)
+                return 1
+    except KeyboardInterrupt:
+        print(f"\nInterrupted at or after {in_progress}. Check this series in Sonarr.", file=sys.stderr)
+        print_report("CONFIRMED CHANGES", confirmed)
+        return 130
     print_report("CONFIRMED CHANGES", confirmed)
     return 0
 
@@ -947,7 +984,7 @@ def options(parser, name):
         mode = checks.add_mutually_exclusive_group()
         mode.add_argument("--verify-before", type=int, metavar="YEAR",
                           help="Preview monitoring changes by series start year. For older series, require Ended status. Require files for every regular episode. Ignore HDR and Atmos.")
-        flag(mode, "--verify-hdr-atmos", "Check monitored and unmonitored seasons for HDR and Atmos. Skip season 0.")
+        flag(mode, "--verify-hdr-atmos", "Check monitored and unmonitored seasons for HDR and Atmos (default). Skip season 0.")
         flag(actions, "--unmonitor", "Stop monitoring selected seasons and qualifying ended series.")
     port = 8686 if name == "lidarr" else 8989
     settings.add_argument("--url", f"--{name}-url", default=f"http://localhost:{port}",
@@ -966,12 +1003,14 @@ def connect(service, base, version, parser):
     if not key:
         parser.error("No API key provided.")
 
+    opener = build_opener(NoRedirect)
+
     def api(endpoint, method="GET", body=None):
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = Request(base + f"/api/{version}/" + endpoint, data=data, method=method,
                       headers={"X-Api-Key": key, "Content-Type": "application/json",
                                "Accept": "application/json"})
-        with urlopen(req, timeout=60) as response:
+        with opener.open(req, timeout=60) as response:
             raw = response.read()
         return json.loads(raw) if raw else None
 
@@ -1007,9 +1046,12 @@ def main():
     try:
         return run(connect(service, url.rstrip("/"), version, parser), args)
     except HTTPError as exc:
-        print(f"{service} API error HTTP {exc.code}. Check the URL and API key.", file=sys.stderr)
+        # Python before 3.11 reports a 308 redirect as an HTTP error.
+        hint = ("Redirect refused. Set --url to the final server address." if 300 <= exc.code < 400
+                else "Check the URL and API key.")
+        print(f"{service} API error HTTP {exc.code}. {hint}", file=sys.stderr)
         return 1
-    except (URLError, ValueError, OSError, KeyError, TypeError) as exc:
+    except API_ERRORS as exc:
         print(f"{service} error: {exc}", file=sys.stderr)
         return 1
 
@@ -1017,5 +1059,8 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (KeyboardInterrupt, EOFError):
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        sys.exit(130)
+    except EOFError:
         sys.exit("\nAborted.")
