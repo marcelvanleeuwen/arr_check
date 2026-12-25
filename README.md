@@ -24,7 +24,7 @@ Enter your API key when prompted, or set `LIDARR_API_KEY` or `SONARR_API_KEY` in
 | `--verify-mixed` | Find albums with mixed codecs, mixed bit depths, or lossy files alongside files of known bit depth. MP3 and FLAC count as mixed even when the FLAC bit depth is unknown. |
 | `--verify-vinyl` | Check all albums for vinyl sources, including unmonitored albums. Shows each result as the scan runs, including audio details and progress. |
 | `--ffprobe` | Read audio files directly. Requires FFmpeg's `ffprobe` and access to the file paths used by Lidarr. Alias: `--verify-files`. |
-| `--unmonitor` | Stop monitoring complete albums found by `--verify-24bit`. |
+| `--unmonitor` | Stop monitoring complete 24-bit albums. Requires `--verify-24bit`; that check on its own changes nothing. |
 | `--remove` | Remove all files from eligible albums found by `--verify-incomplete`, `--verify-mixed` or `--verify-vinyl`. Keep or turn album monitoring on. |
 
 Scan incomplete albums first. The second command asks for confirmation before removing all remaining files from eligible albums.

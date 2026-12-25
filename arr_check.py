@@ -934,11 +934,11 @@ def options(parser, name):
     actions = parser.add_argument_group("Actions")
     settings = parser.add_argument_group("Settings")
     if name == "lidarr":
-        flag(checks, "--verify-24bit", "Check all albums for complete 24-bit audio, including unmonitored albums (default).")
+        flag(checks, "--verify-24bit", "Check all albums for complete 24-bit audio, including unmonitored albums (default). Read-only: add --unmonitor to stop monitoring them.")
         flag(checks, "--verify-incomplete", "Find partially downloaded albums. With --remove, clear monitored albums with confirmed missing tracks.")
         flag(checks, "--verify-mixed", "Check all albums for different codecs, different bit depths, or both lossy files and files with a known bit depth.")
         flag(checks, "--verify-vinyl", "Find vinyl sources, including unmonitored albums.")
-        flag(actions, "--unmonitor", "Stop monitoring complete albums found by --verify-24bit.")
+        flag(actions, "--unmonitor", "Stop monitoring complete 24-bit albums. Requires --verify-24bit.")
         flag(actions, "--remove", "Remove all files from selected incomplete, mixed or vinyl albums. Removal takes priority over --unmonitor.")
         flag(settings, "--ffprobe", "Read files directly with ffprobe.", "--verify-files")
         parser.epilog = "Example: %(prog)s --verify-mixed --remove. Removal requires a Lidarr recycle bin. Removal applies to all selected removal checks."
